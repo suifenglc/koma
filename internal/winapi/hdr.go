@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"image"
@@ -11,6 +12,11 @@ import (
 	"runtime"
 	"sync"
 )
+
+// errDXGIAllBlack reports a GPU desktop capture that returned an all-black
+// frame, which selectMonitorCapture rescues with a software (GDI) capture.
+// It is shared so the cross-platform fallback policy is testable everywhere.
+var errDXGIAllBlack = errors.New("winapi: desktop surface remained all-black")
 
 // HDRFrame holds a raw Windows scRGB linear floating-point desktop capture
 // (DXGI_FORMAT_R16G16B16A16_FLOAT, where 1.0 = 80 nits in BT.709 primaries).

@@ -23,7 +23,7 @@ func walkRepoGoFiles(t *testing.T, includeTests bool, fn func(path string, fset 
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", "build", ".mygo", "scratch":
+			case ".git", "build", ".mygo", "scratch", "...":
 				return filepath.SkipDir
 			}
 			return nil
@@ -577,7 +577,7 @@ func TestMarkdownRelativeLinksResolve(t *testing.T) {
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", "build", ".mygo", "scratch":
+			case ".git", "build", ".mygo", "scratch", "...":
 				return filepath.SkipDir
 			}
 			return nil

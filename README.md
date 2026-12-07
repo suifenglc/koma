@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/Kutius/koma/releases"><img src="https://img.shields.io/github/v/release/Kutius/koma?style=flat-square&color=1E62F0" alt="Release" /></a>
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-18181B?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Linux-18181B?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Go-1.27%2B%20%7C%20Direct3D%2011-2667F5?style=flat-square" alt="Go" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3F3F46?style=flat-square" alt="License" /></a>
 </p>
@@ -56,6 +56,20 @@
 - `Koma.exe`：单文件便携版，双击即用
 - `koma-setup-<version>-amd64.exe`：Windows 安装程序（支持应用内自动更新）
 
+### Linux（Fedora 44 / RHEL 系）
+
+- `koma-<version>-1.x86_64.rpm`：`sudo dnf install ./koma-<version>-1.x86_64.rpm`
+- `koma-<version>-linux-<arch>.tar.gz`：解压后运行 `./install.sh`，安装到 `~/.local`
+
+截图能力依赖的运行时工具（RPM 包已声明，首次运行若缺失请补装）：
+
+| 会话类型 | 需要的工具 | Fedora 补装命令 |
+| :--- | :--- | :--- |
+| X11 | `scrot`、`xdotool`、`xrandr` | `sudo dnf install scrot xdotool xorg-x11-utils` |
+| Wayland | `grim` | `sudo dnf install grim` |
+
+Wayland 受协议限制无法枚举任意窗口矩形，因此窗口级吸附（`ListVisibleWindows`）与元素级吸附不可用，Koma 会自动降级为整屏框选。
+
 ## 快捷键
 
 全局快捷键、默认保存目录、导出格式（PNG / JPEG）与静默快速保存均可在设置中自定义。
@@ -81,7 +95,7 @@
 
 ## 开发与构建
 
-环境要求：Go 1.27+（Windows amd64）。
+环境要求：Go 1.27+（零 CGO，可直接交叉编译）。
 
 ```powershell
 # 运行单元测试与界面回归测试
@@ -90,11 +104,14 @@ go test -v ./...
 # 停止托盘常驻进程并构建 Koma.exe 与安装包
 Get-Process -Name Koma -ErrorAction SilentlyContinue | Stop-Process -Force
 go tool mygo build
+
+# 交叉构建 Linux（Fedora 44）：RPM + tar.gz + install.sh
+.\build-linux.ps1                 # -Arch arm64 可构建 aarch64
 ```
 
-构建产物位于 `build/windows-amd64/`：
-- `Koma.exe`：独立便携版
-- `koma-setup-<version>-amd64.exe`：Windows 安装程序
+构建产物位于 `build/<os>-<arch>/`：
+- Windows：`Koma.exe`（便携版）、`koma-setup-<version>-amd64.exe`（安装程序）
+- Linux：`koma`（便携二进制）、`koma-<version>-1.x86_64.rpm`、`koma-<version>-linux-amd64.tar.gz`、`install.sh`
 
 ## 致谢
 

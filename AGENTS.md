@@ -18,6 +18,23 @@ Get-Process -Name Koma -ErrorAction SilentlyContinue | Stop-Process -Force
 go tool mygo build
 ```
 
+### Linux (Fedora 44 target, cross-compiled from Windows)
+
+```powershell
+# Cross-build: produces build/linux-amd64/{koma, koma-<version>-1.x86_64.rpm, koma-<version>-linux-amd64.tar.gz, install.sh, koma.desktop}
+.\build-linux.ps1                 # amd64; -Arch arm64 for aarch64
+```
+
+- `internal/winapi/capture_linux.go` (`//go:build linux`) is the Linux desktop
+  bridge: X11 via `scrot` + `xdotool` + `xrandr`, Wayland via `grim`. HDR capture
+  and UIA-style element probing are Windows-only, so `ElementProber` returns nil
+  there and `ScreenGrabber` reuses `CaptureRect`.
+- Keep Linux free of cgo: no X11/GBM/Vulkan client libraries. Capture must go
+  through the compositor's CLI tools so `CGO_ENABLED=0` holds.
+- `mygo.json` `linux.depends.rpm` lists the runtime RPM requirements
+  (`xdotool`, `scrot`, `grim`, `libnotify`); `webview: false`
+  because Koma never shows a web page.
+
 When changing UI, shaders, icons, or layout, inspect `KOMA_PREVIEW_DIR` PNGs (`Home`, `QQ overlay`, `100% fullscreen overlay`, `Studio`, `Scroll overlay`).
 
 ## Design & UX Discipline

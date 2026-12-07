@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0
+
+- **Linux 版可用**：新增 Fedora 44 等 Linux 平台的版本，提供 RPM 安装包与免安装压缩包，截图、标注、长截图与贴图在 X11、Wayland 下都能正常使用。
+- **窗口吸附降级**：Wayland 无法枚举窗口时，截图会自动改为整屏框选，不影响其余功能。
+
 ## 0.7.0
 
 - **识别二维码**：框选画面包含二维码时自动识别，并在选区旁浮出快捷条，一键打开链接或复制内容。
@@ -120,3 +125,8 @@
 ## 0.2.0
 
 - 新增 QQ 截图风格实时滚动长截图（手动滚轮与自动滚动拼接、实时液态玻璃预览）。
+## 2026-12-07
+
+- 本轮改动：（未提供摘要）
+- 变更文件：github/workflows/ci.yml、.gitignore、AGENTS.md、CHANGELOG.md、README.md、arch_invariants_test.go、internal/winapi/capture_other.go、internal/winapi/hdr.go、internal/winapi/hdr_test.go、internal/winapi/hdr_windows.go、internal/winapi/windows_windows.go、mygo.json、build-linux.ps1、internal/winapi/capture_linux.go、internal/winapi/capture_linux_test.go、internal/winapi/hdr_windows_test.go、internal/winapi/windows.go
+

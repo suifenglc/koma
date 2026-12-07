@@ -56,3 +56,19 @@ jobs:
           go-version-file: go.mod
       - name: Verify windows/amd64 and windows/arm64 builds
         run: go tool mygo build -platform windows/amd64,windows/arm64 -skip-installer
+
+  linux-build:
+    if: ${{ !inputs.skip-build-check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Verify linux/amd64 build, RPM and tarball
+        env:
+          CGO_ENABLED: "0"
+        run: go tool mygo build -platform linux/amd64
+      - name: List Linux artifacts
+        run: ls -lh build/linux-amd64

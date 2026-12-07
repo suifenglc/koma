@@ -17,7 +17,6 @@ import (
 
 var (
 	errHDRNoFrameYet = errors.New("winapi: HDR initial frame not ready yet")
-	errDXGIAllBlack  = errors.New("winapi: DXGI desktop surface remained all-black")
 
 	dxgiDLL  = windows.NewLazySystemDLL("dxgi.dll")
 	d3d11DLL = windows.NewLazySystemDLL("d3d11.dll")

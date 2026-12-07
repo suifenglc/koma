@@ -9,5 +9,16 @@
   },
   "windows": {
     "console": false
+  },
+  "linux": {
+    "maintainer": "Koma",
+    "comment": "Cross-platform screenshot, annotation and OCR tool",
+    "categories": ["Utility", "Screenshot", "Capture"],
+    "depends": {
+      "rpm": ["xdotool", "scrot", "grim", "libnotify"]
+    },
+    "webview": false,
+    "command": ["koma", "Koma"],
+    "formats": ["rpm"]
   }
 }
