@@ -130,3 +130,7 @@
 - 本轮改动：（未提供摘要）
 - 变更文件：github/workflows/ci.yml、.gitignore、AGENTS.md、CHANGELOG.md、README.md、arch_invariants_test.go、internal/winapi/capture_other.go、internal/winapi/hdr.go、internal/winapi/hdr_test.go、internal/winapi/hdr_windows.go、internal/winapi/windows_windows.go、mygo.json、build-linux.ps1、internal/winapi/capture_linux.go、internal/winapi/capture_linux_test.go、internal/winapi/hdr_windows_test.go、internal/winapi/windows.go
 
+## 2026-12-07
+
+- 本轮改动：（未提供摘要）
+
