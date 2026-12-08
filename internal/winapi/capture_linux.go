@@ -1,10 +1,10 @@
-﻿//go:build linux
+//go:build linux
 
 package winapi
 
 import (
-	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -20,20 +20,40 @@ import (
 	"time"
 )
 
-// Koma captures the Linux desktop through the compositor's own screenshot
-// tools (scrot on X11, grim on Wayland) instead of speaking a capture
-// protocol directly, so no cgo or X11 client library is needed. Every entry
-// point reports errLinuxCapture when the session lacks a usable tool, and the
-// app then disables the affected feature instead of failing the whole capture.
+// Koma captures the Linux desktop through the session's own screenshot tools
+// instead of speaking a capture protocol directly, so it stays free of cgo and
+// of X11/Wayland client libraries: scrot under X11, grim under Wayland.
+//
+// Both tools address a rectangle natively, so a capture comes back already
+// sized to the requested rect. Geometry comes from the compositor the session
+// actually runs: xrandr under X11, and the compositor's own query tool under
+// Wayland (wlr-randr for wlroots, swaymsg, hyprctl, weston-info). When none of
+// those answers, Koma captures the screen once and reads its own extent, so a
+// single-monitor session still works with only grim installed.
+//
+// Every entry point reports errLinuxCapture when the session lacks a usable
+// tool, and the app then disables the affected feature instead of failing the
+// whole capture.
 
 var errLinuxCapture = errors.New("winapi: screenshot tools are unavailable on this desktop session")
+
+const (
+	// captureTimeout bounds one screenshot; PNG encoding of a 4K frame is the
+	// slowest part of a tool capture.
+	captureTimeout = 4 * time.Second
+	// toolTimeout bounds a geometry query or a window probe.
+	toolTimeout = 2 * time.Second
+	// sdrWhiteNits is a fixed placeholder: Linux has no HDR desktop path, so
+	// tone mapping never reads it.
+	sdrWhiteNits = 200.0
+)
 
 // WindowInfo describes a visible top-level desktop window in physical pixels.
 type WindowInfo struct {
 	Handle       uintptr
 	Title        string
 	Bounds       image.Rectangle
-	CornerRadius int  // not detected on Linux
+	CornerRadius int // not detected on Linux
 	Maximized    bool
 }
 
@@ -58,32 +78,26 @@ type MonitorCapture struct {
 }
 
 var (
-	displayServerOnce   sync.Once
-	displayServerIsX11  bool
+	displayServerOnce  sync.Once
+	displayServerIsX11 bool
 
-	escOnce   sync.Once
-	escMu     sync.RWMutex
-	escPressed bool
+	waylandGeoMu   sync.Mutex
+	waylandGeoList []Monitor
+	waylandGeoAt   time.Time
+
+	probeOnce sync.Once
+	probeRect image.Rectangle
 )
 
-// displayServer reports whether the session is X11. Wayland has no
-// per-window or arbitrary-rectangle read API, so those paths fall back to
-// compositor-wide captures there.
+// displayServer reports whether the session is X11. A Wayland session also
+// exports DISPLAY through XWayland, but those screens hold XWayland surfaces
+// only, so grim is the only tool that can see a Wayland desktop.
 func displayServer() (x11 bool) {
 	displayServerOnce.Do(func() {
-		displayServerIsX11 = x11DisplayServer()
+		displayServerIsX11 = strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) == "" &&
+			(strings.TrimSpace(os.Getenv("DISPLAY")) != "" || hasTool("xdotool"))
 	})
 	return displayServerIsX11
-}
-
-func x11DisplayServer() bool {
-	if strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) != "" {
-		return false
-	}
-	if strings.TrimSpace(os.Getenv("DISPLAY")) != "" {
-		return true
-	}
-	return hasTool("xdotool")
 }
 
 // hasTool reports whether name is runnable in PATH.
@@ -100,186 +114,174 @@ func hasTool(name string) bool {
 	return false
 }
 
-// runTool runs name with argv and returns its trimmed stdout.
-func runTool(timeout time.Duration, name string, argv ...string) (string, error) {
-	cmd := exec.Command(name, argv...)
-	if !hasTool(name) {
-		return "", fmt.Errorf("%w: %s not found in PATH", errLinuxCapture, name)
-	}
+// runCmd runs cmd and returns its trimmed stdout and stderr, killing it when
+// timeout elapses.
+func runCmd(timeout time.Duration, cmd *exec.Cmd) (string, string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if timeout > 0 {
-		done := make(chan error, 1)
-		go func() { done <- cmd.Run() }()
-		select {
-		case err := <-done:
-			if err != nil {
-				return "", fmt.Errorf("%w: %s %s: %v: %s", errLinuxCapture, name, strings.Join(argv, " "), err, strings.TrimSpace(stderr.String()))
-			}
-		case <-time.After(timeout):
-			_ = cmd.Process.Kill()
-			return "", fmt.Errorf("%w: %s %s timed out", errLinuxCapture, name, strings.Join(argv, " "))
-		}
-	} else if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("%w: %s %s: %v: %s", errLinuxCapture, name, strings.Join(argv, " "), err, strings.TrimSpace(stderr.String()))
+	if timeout <= 0 {
+		return strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String()), cmd.Run()
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	done := make(chan error, 1)
+	go func() { done <- cmd.Run() }()
+	select {
+	case err := <-done:
+		return strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String()), err
+	case <-time.After(timeout):
+		_ = cmd.Process.Kill()
+		return "", "", fmt.Errorf("%w: %s timed out after %s", errLinuxCapture, cmd.Path, timeout)
+	}
 }
 
-// captureRegionBytes returns the packed RGBA pixels of rect read from the
-// desktop.
-func captureRegionBytes(rect image.Rectangle) (*image.RGBA, error) {
-	rect = rect.Canon()
-	if rect.Dx() <= 0 || rect.Dy() <= 0 {
-		return nil, fmt.Errorf("winapi: invalid capture rect %v", rect)
+// runTool runs name with argv and returns its trimmed stdout.
+func runTool(timeout time.Duration, name string, argv ...string) (string, error) {
+	if !hasTool(name) {
+		return "", fmt.Errorf("%w: %s not found in PATH", errLinuxCapture, name)
 	}
-	if displayServer() {
-		if hasTool("scrot") {
-			// scrot has no raw RGB output mode; it writes PNG straight to
-			// stdout, which we decode. The -z flag suppresses its startup
-			// delay so scroll stitching can sample at frame rate.
-			out, err := runTool(4*time.Second, "scrot", "-z", "-p", fmt.Sprintf("%d,%d %dx%d", rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()), "/dev/stdout")
-			if err == nil && len(out) > 0 {
-				if img, perr := pngToRGBA(out); perr == nil {
-					return img, nil
-				}
-			}
-		}
-		return nil, fmt.Errorf("%w: scrot not available on X11", errLinuxCapture)
-	}
-	// Wayland: grim covers the whole virtual screen, then crop.
-	virtual, err := captureVirtualScreenBytes()
+	out, errOut, err := runCmd(timeout, exec.Command(name, argv...))
 	if err != nil {
-		return nil, err
+		return "", fmt.Errorf("%w: %s %s: %v: %s", errLinuxCapture, name, strings.Join(argv, " "), err, errOut)
 	}
-	chans := pixelChannels(virtual)
-	if chans == 0 {
-		return nil, fmt.Errorf("%w: empty capture", errLinuxCapture)
-	}
-	vb := VirtualDesktopBounds()
-	sub := rect.Intersect(vb)
-	if sub.Dx() <= 0 || sub.Dy() <= 0 {
-		return nil, fmt.Errorf("%w: rect %v outside the virtual screen %v", errLinuxCapture, rect, vb)
-	}
-	row := sub.Dy() * sub.Dx() * chans
-	start := (sub.Min.Y-vb.Min.Y) * vb.Dx() * chans + (sub.Min.X-vb.Min.X)*chans
-	if start < 0 || start+row > len(virtual) {
-		return nil, fmt.Errorf("%w: capture too small for %v", errLinuxCapture, rect)
-	}
-	cropped := make([]byte, row)
-	for y := 0; y < sub.Dy(); y++ {
-		base := start + y*sub.Dx()*chans
-		copy(cropped[y*sub.Dx()*chans:], virtual[base:base+sub.Dx()*chans])
-	}
-	img := rawToRGBA(cropped, sub.Dx(), sub.Dy(), chans)
-	if img == nil {
-		return nil, fmt.Errorf("%w: could not decode the %v capture", errLinuxCapture, rect)
-	}
-	return img, nil
+	return out, nil
 }
 
-// pngToRGBA parses a PNG capture into a packed *image.RGBA anchored at (0,0).
-func pngToRGBA(data string) (*image.RGBA, error) {
-	img, _, err := image.Decode(bytes.NewReader([]byte(data)))
-	if err != nil {
-		return nil, err
+// captureToTemp asks name to write its screenshot into a temp PNG and returns
+// the decoded pixels.
+func captureToTemp(timeout time.Duration, name string, argv ...string) (*image.RGBA, error) {
+	if !hasTool(name) {
+		return nil, fmt.Errorf("%w: %s not found in PATH", errLinuxCapture, name)
 	}
+	f, err := os.CreateTemp("", "koma-capture-*.png")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errLinuxCapture, err)
+	}
+	path := f.Name()
+	_ = f.Close()
+	defer os.Remove(path)
+
+	args := append(append([]string{}, argv...), path)
+	_, errOut, err := runCmd(timeout, exec.Command(name, args...))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s %s: %v: %s", errLinuxCapture, name, strings.Join(argv, " "), err, errOut)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errLinuxCapture, err)
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s wrote an unreadable image: %v", errLinuxCapture, name, err)
+	}
+	return toOpaqueRGBA(img), nil
+}
+
+// toOpaqueRGBA copies img into a tightly packed *image.RGBA with alpha forced
+// opaque, so downstream blend math never meets a half-transparent capture.
+func toOpaqueRGBA(img image.Image) *image.RGBA {
 	b := img.Bounds()
 	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(dst, dst.Bounds(), img, b.Min, draw.Src)
-	return dst, nil
-}
-
-// captureVirtualScreenBytes dumps every monitor at once.
-func captureVirtualScreenBytes() ([]byte, error) {
-	if displayServer() {
-		if hasTool("scrot") {
-			out, err := runTool(4*time.Second, "scrot", "-z", "--raw", "/dev/stdout")
-			if err == nil && len(out) > 0 {
-				return []byte(out), nil
-			}
-		}
-		return nil, fmt.Errorf("%w: scrot not available on X11", errLinuxCapture)
-	}
-	if hasTool("grim") {
-		out, err := runTool(4*time.Second, "grim", "-o", "-", "--format", "rgb8")
-		if err == nil && len(out) > 0 {
-			return []byte(out), nil
-		}
-	}
-	return nil, fmt.Errorf("%w: grim not available on Wayland", errLinuxCapture)
-}
-
-// pixelChannels infers the bytes per pixel of a raw dump.
-func pixelChannels(raw []byte) int {
-	if len(raw) == 0 {
-		return 0
-	}
-	vb := VirtualDesktopBounds()
-	px := int64(vb.Dx()) * int64(vb.Dy())
-	if px <= 0 {
-		return 0
-	}
-	for _, c := range []int{4, 3} {
-		if int64(len(raw)) == px*int64(c) {
-			return c
-		}
-	}
-	return 0
-}
-
-// rawToRGBA converts a little-endian RGB or RGBA dump of size w*h into a
-// packed *image.RGBA.
-func rawToRGBA(raw []byte, w, h, chans int) *image.RGBA {
-	if chans == 0 || w <= 0 || h <= 0 {
-		return nil
-	}
-	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	rows := int64(w) * int64(h)
-	for i, d := int64(0), 0; i < rows; i, d = i+1, d+4 {
-		o := i * int64(chans)
-		if o+int64(chans) > int64(len(raw)) {
-			break
-		}
-		dst.Pix[d] = raw[o]
-		dst.Pix[d+1] = raw[o+1]
-		dst.Pix[d+2] = raw[o+2]
-		dst.Pix[d+3] = 255
+	for i := 3; i < len(dst.Pix); i += 4 {
+		dst.Pix[i] = 255
 	}
 	return dst
 }
 
-// ListMonitors enumerates the connected displays from xrandr (X11) or falls
-// back to the virtual screen bounds on Wayland, where per-monitor geometry is
-// not readable without a compositor protocol.
+// cropRect returns the rect part of full, whose top-left corner sits at
+// origin in desktop coordinates (which may be negative on a left-extended
+// virtual screen).
+func cropRect(full *image.RGBA, origin image.Point, rect image.Rectangle) (*image.RGBA, error) {
+	whole := image.Rect(origin.X, origin.Y, origin.X+full.Bounds().Dx(), origin.Y+full.Bounds().Dy())
+	sub := rect.Canon().Intersect(whole)
+	if sub.Dx() <= 0 || sub.Dy() <= 0 {
+		return nil, fmt.Errorf("%w: rect %v misses the captured %v", errLinuxCapture, rect, whole)
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, sub.Dx(), sub.Dy()))
+	for y := 0; y < sub.Dy(); y++ {
+		srcOff := (sub.Min.Y-origin.Y)*full.Stride + (sub.Min.X-origin.X)*4
+		if srcOff < 0 || srcOff+sub.Dx()*4 > len(full.Pix) {
+			return nil, fmt.Errorf("%w: capture is too small for %v", errLinuxCapture, rect)
+		}
+		dstOff := y * dst.Stride
+		copy(dst.Pix[dstOff:dstOff+sub.Dx()*4], full.Pix[srcOff:srcOff+sub.Dx()*4])
+	}
+	return dst, nil
+}
+
+// captureFullScreen grabs whatever the session's tool can frame.
+func captureFullScreen() (*image.RGBA, error) {
+	switch {
+	case displayServer() && hasTool("scrot"):
+		return captureToTemp(captureTimeout, "scrot", "-z", "-o", "-F")
+	case hasTool("grim"):
+		return captureToTemp(captureTimeout, "grim")
+	case hasTool("gnome-screenshot"):
+		return captureToTemp(captureTimeout, "gnome-screenshot", "-f")
+	}
+	return nil, fmt.Errorf("%w: no screenshot tool found in PATH", errLinuxCapture)
+}
+
+// probeBounds captures the screen once and reads its extent, so a session with
+// no geometry query tool still answers its own size.
+func probeBounds() image.Rectangle {
+	probeOnce.Do(func() {
+		img, err := captureFullScreen()
+		if err == nil && img != nil {
+			probeRect = image.Rect(0, 0, img.Bounds().Dx(), img.Bounds().Dy())
+		}
+	})
+	return probeRect
+}
+
 func ListMonitors() []Monitor {
-	x11 := displayServer()
-	var mons []Monitor
-	if x11 && hasTool("xrandr") {
-		out, err := runTool(2*time.Second, "xrandr", "--query")
-		if err == nil {
+	if displayServer() {
+		var mons []Monitor
+		if out, err := runTool(toolTimeout, "xrandr", "--query"); err == nil {
 			mons = parseXrandrMonitors(out)
 		}
-	}
-	if len(mons) == 0 {
-		// Headless, or Wayland where per-monitor geometry is unreadable
-		// without a compositor protocol: one virtual screen entry.
-		b := VirtualDesktopBounds()
-		if !b.Empty() {
-			label := "Wayland"
-			if x11 {
-				label = "X11"
+		if len(mons) == 0 {
+			if b := x11DisplayBounds(); !b.Empty() {
+				mons = []Monitor{oneMonitor(1, "X11", b)}
 			}
-			mons = []Monitor{{Handle: 1, DeviceName: label, Bounds: b, Work: b, DPI: 96, Scale: 1, Primary: true, SDRWhiteNits: 200}}
+		}
+		return mons
+	}
+	mons := waylandMonitorGeometry()
+	if len(mons) == 0 {
+		if b := probeBounds(); !b.Empty() {
+			mons = []Monitor{oneMonitor(1, "wayland", b)}
 		}
 	}
 	return mons
 }
 
+func oneMonitor(handle uintptr, name string, bounds image.Rectangle) Monitor {
+	return Monitor{
+		Handle: handle, DeviceName: name,
+		Bounds: bounds, Work: bounds,
+		DPI: 96, Scale: 1, Primary: true, SDRWhiteNits: sdrWhiteNits,
+	}
+}
+
+func unionMonitorBounds(mons []Monitor) image.Rectangle {
+	var out image.Rectangle
+	for _, m := range mons {
+		if m.Bounds.Empty() {
+			continue
+		}
+		if out.Empty() {
+			out = m.Bounds
+		} else {
+			out = out.Union(m.Bounds)
+		}
+	}
+	return out
+}
+
 // parseXrandrMonitors reads the "connected <WxH+X+Y>" lines of an xrandr
-// --query dump. Each monitor's work area is left unset because the overlay
-// only needs the geometry to size its full-bleed surface.
+// --query dump. Each monitor's work area mirrors its bounds because xrandr does
+// not report it and the overlay only needs the geometry to size its surface.
 func parseXrandrMonitors(out string) []Monitor {
 	var mons []Monitor
 	var current bool
@@ -310,68 +312,175 @@ func parseXrandrMonitors(out string) []Monitor {
 			current = false
 			continue
 		}
+		bounds := image.Rect(x, y, x+w, y+h)
 		mons = append(mons, Monitor{
-			Handle:     uintptr(len(mons) + 1),
-			DeviceName: name,
-			Bounds:     image.Rect(x, y, x+w, y+h),
-			DPI:        96,
-			Scale:      1,
-			Primary:    primary,
-			SDRWhiteNits: 200,
+			Handle: uintptr(len(mons) + 1), DeviceName: name,
+			Bounds: bounds, Work: bounds,
+			DPI: 96, Scale: 1, Primary: primary, SDRWhiteNits: sdrWhiteNits,
 		})
 		current = false
 	}
 	return mons
 }
 
+// xrandrScreenBounds reads xrandr's "Screen 0: <W>x<H>+<X>+<Y>" line, which
+// spans every connected monitor in one coordinate space.
+func xrandrScreenBounds() image.Rectangle {
+	out, err := runTool(1500*time.Millisecond, "xrandr", "--query")
+	if err != nil {
+		return image.Rectangle{}
+	}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "Screen ") {
+			continue
+		}
+		var num, w, h, x, y int
+		if _, err := fmt.Sscanf(line, "Screen %d: %dx%d+%d+%d", &num, &w, &h, &x, &y); err == nil && w > 0 && h > 0 {
+			return image.Rect(x, y, x+w, y+h)
+		}
+	}
+	return image.Rectangle{}
+}
+
+// x11DisplayBounds is the whole virtual screen as xrandr (or xdotool) sees it.
+func x11DisplayBounds() image.Rectangle {
+	if b := xrandrScreenBounds(); !b.Empty() {
+		return b
+	}
+	out, err := runTool(1500*time.Millisecond, "xdotool", "getdisplaygeometry")
+	if err != nil {
+		return image.Rectangle{}
+	}
+	var w, h int
+	if _, err := fmt.Sscanf(out, "%d %d", &w, &h); err == nil && w > 0 && h > 0 {
+		return image.Rect(0, 0, w, h)
+	}
+	return image.Rectangle{}
+}
+
+// x11GrabOrigin is the anchor of a full-screen scrot grab, i.e. the virtual
+// screen's top-left corner.
+func x11GrabOrigin() image.Point {
+	if b := xrandrScreenBounds(); !b.Empty() {
+		return b.Min
+	}
+	return image.Point{}
+}
+
+// waylandMonitorGeometry asks the compositor for its outputs, trying the tool
+// each family ships, cached briefly so a hot-plug settles.
+func waylandMonitorGeometry() []Monitor {
+	waylandGeoMu.Lock()
+	defer waylandGeoMu.Unlock()
+	if waylandGeoList != nil && time.Since(waylandGeoAt) < 2*time.Second {
+		return waylandGeoList
+	}
+	waylandGeoList = queryWaylandMonitors()
+	waylandGeoAt = time.Now()
+	return waylandGeoList
+}
+
+func queryWaylandMonitors() []Monitor {
+	if out, err := runTool(toolTimeout, "wlr-randr", "--output"); err == nil {
+		if m := parseWlrRandrOutputs(out); len(m) > 0 {
+			return m
+		}
+	}
+	if out, err := runTool(toolTimeout, "swaymsg", "-t", "outputs"); err == nil {
+		if m := parseWaylandJSONOutputs(out); len(m) > 0 {
+			return m
+		}
+	}
+	if out, err := runTool(toolTimeout, "hyprctl", "monitors", "-j"); err == nil {
+		if m := parseWaylandJSONOutputs(out); len(m) > 0 {
+			return m
+		}
+	}
+	if out, err := runTool(toolTimeout, "weston-info", "-t", "displays"); err == nil {
+		if b := parseWestonDisplays(out); !b.Empty() {
+			return []Monitor{oneMonitor(1, "weston-output-1", b)}
+		}
+	}
+	return nil
+}
+
+// parseWlrRandrOutputs reads "wlr-randr --output" lines such as
+// "HDMI-A-1 1920,0,1920x1080,144.00,true".
+func parseWlrRandrOutputs(out string) []Monitor {
+	var mons []Monitor
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		var x, y, w, h int
+		if _, err := fmt.Sscanf(fields[1], "%d,%d,%dx%d", &x, &y, &w, &h); err != nil || w <= 0 || h <= 0 {
+			continue
+		}
+		mons = append(mons, Monitor{
+			Handle: uintptr(len(mons) + 1), DeviceName: fields[0],
+			Bounds: image.Rect(x, y, x+w, y+h), Work: image.Rect(x, y, x+w, y+h),
+			DPI: 96, Scale: 1, Primary: len(mons) == 0, SDRWhiteNits: sdrWhiteNits,
+		})
+	}
+	return mons
+}
+
+// parseWaylandJSONOutputs reads swaymsg's and hyprctl's output lists.
+func parseWaylandJSONOutputs(out string) []Monitor {
+	var js []struct {
+		Name     string `json:"name"`
+		X        int    `json:"x"`
+		Y        int    `json:"y"`
+		Width    int    `json:"width"`
+		Height   int    `json:"height"`
+		Disabled bool   `json:"disabled"`
+	}
+	if err := json.Unmarshal([]byte(out), &js); err != nil {
+		return nil
+	}
+	var mons []Monitor
+	for _, o := range js {
+		if o.Name == "" || o.Width <= 0 || o.Height <= 0 || o.Disabled {
+			continue
+		}
+		mons = append(mons, Monitor{
+			Handle: uintptr(len(mons) + 1), DeviceName: o.Name,
+			Bounds: image.Rect(o.X, o.Y, o.X+o.Width, o.Y+o.Height),
+			Work:   image.Rect(o.X, o.Y, o.X+o.Width, o.Y+o.Height),
+			DPI:    96, Scale: 1, Primary: len(mons) == 0, SDRWhiteNits: sdrWhiteNits,
+		})
+	}
+	return mons
+}
+
+// parseWestonDisplays reads weston-info's "displays: { <W>x<H> }" line.
+func parseWestonDisplays(out string) image.Rectangle {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		i := strings.Index(line, "displays:")
+		if i < 0 {
+			continue
+		}
+		var w, h int
+		if _, err := fmt.Sscanf(line[i:], "displays: { %dx%d", &w, &h); err == nil && w > 0 && h > 0 {
+			return image.Rect(0, 0, w, h)
+		}
+	}
+	return image.Rectangle{}
+}
+
 // VirtualDesktopBounds returns the combined geometry of all monitors in
 // physical pixels, used by the overlay to size its full-bleed surface.
 func VirtualDesktopBounds() image.Rectangle {
-	if x11 := displayServer(); x11 && hasTool("xrandr") {
-		// xrandr's "Screen 0: <W>x<H>+<X>+<Y>" line spans every monitor and
-		// never calls back into ListMonitors, so this is safe to poll.
-		if out, err := runTool(1500*time.Millisecond, "xrandr", "--query"); err == nil {
-			for _, line := range strings.Split(out, "\n") {
-				line = strings.TrimSpace(line)
-				if !strings.HasPrefix(line, "Screen ") {
-					continue
-				}
-				var num, w, h, x, y int
-				if _, err := fmt.Sscanf(line, "Screen %d: %dx%d+%d+%d", &num, &w, &h, &x, &y); err == nil && w > 0 && h > 0 {
-					return image.Rect(x, y, x+w, y+h)
-				}
-			}
-		}
-		if out, err := runTool(1500*time.Millisecond, "xdotool", "getdisplaygeometry"); err == nil {
-			var w, h int
-			if _, err := fmt.Sscanf(out, "%d %d", &w, &h); err == nil && w > 0 && h > 0 {
-				return image.Rect(0, 0, w, h)
-			}
-		}
+	if displayServer() {
+		return x11DisplayBounds()
 	}
-	return unionMonitorBounds(parseXrandrMonitors(xrandrQuery()))
-}
-
-func xrandrQuery() string {
-	if out, err := runTool(1500*time.Millisecond, "xrandr", "--query"); err == nil {
-		return out
+	if b := unionMonitorBounds(waylandMonitorGeometry()); !b.Empty() {
+		return b
 	}
-	return ""
-}
-
-func unionMonitorBounds(mons []Monitor) image.Rectangle {
-	var out image.Rectangle
-	for _, m := range mons {
-		if m.Bounds.Empty() {
-			continue
-		}
-		if out.Empty() {
-			out = m.Bounds
-		} else {
-			out = out.Union(m.Bounds)
-		}
-	}
-	return out
+	return probeBounds()
 }
 
 // CaptureRect grabs rect straight from the desktop.
@@ -380,7 +489,52 @@ func CaptureRect(rect image.Rectangle) (*image.RGBA, error) {
 	if rect.Dx() <= 0 || rect.Dy() <= 0 {
 		return nil, fmt.Errorf("winapi: invalid capture rect %v", rect)
 	}
-	return captureRegionBytes(rect)
+	img, err := captureRegion(rect)
+	if err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+// captureRegion asks the session's tool for rect, cropping it from a broader
+// grab when the tool cannot address the rect itself.
+func captureRegion(rect image.Rectangle) (*image.RGBA, error) {
+	if displayServer() {
+		if !hasTool("scrot") {
+			return nil, fmt.Errorf("%w: scrot not found in PATH", errLinuxCapture)
+		}
+		// scrot addresses a rect directly, but its X,Y cannot be negative, so a
+		// rect parked left of or above the origin is cropped from a full grab.
+		if rect.Min.X >= 0 && rect.Min.Y >= 0 {
+			img, err := captureToTemp(captureTimeout, "scrot", "-z", "-o", "-a",
+				fmt.Sprintf("%d,%d,%d,%d", rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()), "-F")
+			if err == nil {
+				return img, nil
+			}
+		}
+		full, err := captureFullScreen()
+		if err != nil {
+			return nil, err
+		}
+		return cropRect(full, x11GrabOrigin(), rect)
+	}
+	if hasTool("grim") {
+		img, err := captureToTemp(captureTimeout, "grim", "-g",
+			fmt.Sprintf("%d,%d %dx%d", rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()))
+		if err == nil {
+			return img, nil
+		}
+	}
+	// Without a tool that addresses rects, take the monitor that holds the
+	// rect's centre and crop it.
+	if mons := waylandMonitorGeometry(); len(mons) > 0 {
+		if m, ok := MonitorAtPoint(mons, image.Pt(rect.Min.X+rect.Dx()/2, rect.Min.Y+rect.Dy()/2)); ok {
+			if img, err := captureMonitorImage(m); err == nil {
+				return cropRect(img, m.Bounds.Min, rect)
+			}
+		}
+	}
+	return nil, fmt.Errorf("%w: no screenshot tool could address %v", errLinuxCapture, rect)
 }
 
 // CaptureRectAuto captures rect; Linux has no HDR desktop path.
@@ -390,11 +544,34 @@ func CaptureRectAuto(rect image.Rectangle) (*image.RGBA, error) {
 
 // CaptureMonitor freezes one monitor's contents.
 func CaptureMonitor(m Monitor) (MonitorCapture, error) {
-	img, err := CaptureRect(m.Bounds)
+	img, err := captureMonitorImage(m)
 	if err != nil {
 		return MonitorCapture{}, err
 	}
 	return MonitorCapture{Monitor: m, Image: img}, nil
+}
+
+func captureMonitorImage(m Monitor) (*image.RGBA, error) {
+	if displayServer() {
+		full, err := captureFullScreen()
+		if err != nil {
+			return nil, err
+		}
+		return cropRect(full, x11GrabOrigin(), m.Bounds)
+	}
+	// grim can frame one output by name, which keeps multi-monitor Wayland
+	// sessions exact even where a compositor frames only one output at a time.
+	if m.DeviceName != "" && hasTool("grim") {
+		img, err := captureToTemp(captureTimeout, "grim", "-o", m.DeviceName)
+		if err == nil {
+			return img, nil
+		}
+	}
+	full, err := captureFullScreen()
+	if err != nil {
+		return nil, err
+	}
+	return cropRect(full, image.Point{}, m.Bounds)
 }
 
 // CaptureAllMonitors freezes every monitor.
@@ -407,7 +584,7 @@ func CaptureAllMonitors() ([]MonitorCapture, error) {
 			return nil, err
 		}
 		return []MonitorCapture{{
-			Monitor: Monitor{Bounds: b, Work: b, DPI: 96, Scale: 1, Primary: true, SDRWhiteNits: 200},
+			Monitor: oneMonitor(1, "virtual", b),
 			Image:   img,
 		}}, nil
 	}
@@ -439,7 +616,7 @@ func captureMonitorOrPrimary(mons []Monitor, target *Monitor) (*image.RGBA, Moni
 	}
 	b := VirtualDesktopBounds()
 	img, err := CaptureRect(b)
-	return img, Monitor{Bounds: b, Work: b, DPI: 96, Scale: 1, Primary: true, SDRWhiteNits: 200}, err
+	return img, oneMonitor(1, "virtual", b), err
 }
 
 // CapturePrimaryMonitor freezes the primary monitor.
@@ -464,42 +641,62 @@ func ListVisibleWindows() []WindowInfo {
 	if !displayServer() || !hasTool("xdotool") {
 		return nil
 	}
-	out, err := runTool(2*time.Second, "xdotool", "search", "--onlyvisible", "--maxdepth", "2", "--name", "[^ ]")
+	out, err := runTool(toolTimeout, "xdotool", "search", "--onlyvisible", "--maxdepth", "2", "--name", "[^ ]")
 	if err != nil {
 		return nil
 	}
-	ids := strings.Fields(out)
-	if len(ids) == 0 {
-		return nil
-	}
 	var wins []WindowInfo
-	for _, id := range ids {
-		info, err := runTool(800*time.Millisecond, "xdotool", "getwindowname", id, "getwindowgeometry", id)
+	for _, id := range strings.Fields(out) {
+		info, err := runTool(800*time.Millisecond, "xdotool", "getwindowname", id, "getwindowgeometry", "--shell", id)
 		if err != nil {
 			continue
 		}
-		lines := strings.Split(info, "\n")
-		if len(lines) < 2 {
+		w := parseXWindow(id, info)
+		if w.Title == "" || w.Bounds.Dx() <= 0 {
 			continue
 		}
-		title := strings.TrimSpace(lines[0])
-		if title == "" || title == "Program Manager" {
-			continue
-		}
-		var w, h, x, y int
-		if _, err := fmt.Sscanf(lines[1], "%dx%d+%d+%d", &w, &h, &x, &y); err != nil {
-			continue
-		}
-		if w < 24 || h < 24 {
-			continue
-		}
-		wins = append(wins, WindowInfo{
-			Handle: uintptr(mustUint(id)),
-			Title:  title,
-			Bounds: image.Rect(x, y, x+w, y+h),
-		})
+		wins = append(wins, w)
 	}
 	return wins
+}
+
+// parseXWindow reads "xdotool getwindowname <id> getwindowgeometry --shell <id>",
+// which xdotool answers with the title and then X=/Y=/WIDTH=/HEIGHT= lines.
+func parseXWindow(id, out string) WindowInfo {
+	lines := strings.Split(out, "\n")
+	var w, h, x, y int
+	for _, line := range lines {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(k)) {
+		case "X":
+			x = n
+		case "Y":
+			y = n
+		case "WIDTH":
+			w = n
+		case "HEIGHT":
+			h = n
+		}
+	}
+	if w < 24 || h < 24 {
+		return WindowInfo{}
+	}
+	title := strings.TrimSpace(lines[0])
+	if title == "" || title == "Program Manager" {
+		return WindowInfo{}
+	}
+	return WindowInfo{
+		Handle: uintptr(mustUint(id)),
+		Title:  title,
+		Bounds: image.Rect(x, y, x+w, y+h),
+	}
 }
 
 func mustUint(s string) uint64 {
@@ -514,9 +711,9 @@ func NewElementProber() *ElementProber { return nil }
 // ElementProber has no Linux counterpart.
 type ElementProber struct{}
 
-func (*ElementProber) CollectShallow(uintptr, image.Rectangle) []SnapRect      { return nil }
+func (*ElementProber) CollectShallow(uintptr, image.Rectangle) []SnapRect          { return nil }
 func (*ElementProber) ProbePoint(uintptr, image.Rectangle, image.Point) []SnapRect { return nil }
-func (*ElementProber) Close()                                              {}
+func (*ElementProber) Close()                                                      {}
 
 // TrimWorkingSet releases surplus memory back to the OS.
 func TrimWorkingSet() {
@@ -525,10 +722,9 @@ func TrimWorkingSet() {
 
 const WheelDelta = 120
 
-// ScreenGrabber re-captures one fixed rect repeatedly for the scroll
-// stitcher.
+// ScreenGrabber re-captures one fixed rect repeatedly for the scroll stitcher.
 type ScreenGrabber struct {
-	rect  image.Rectangle
+	rect   image.Rectangle
 	closed bool
 }
 
@@ -538,7 +734,7 @@ func NewScreenGrabber(rect image.Rectangle) (*ScreenGrabber, error) {
 	if rect.Dx() <= 0 || rect.Dy() <= 0 {
 		return nil, fmt.Errorf("winapi: invalid grabber rect %v", rect)
 	}
-	if _, err := captureRegionBytes(rect); err != nil {
+	if _, err := captureRegion(rect); err != nil {
 		return nil, err
 	}
 	return &ScreenGrabber{rect: rect}, nil
@@ -626,40 +822,7 @@ func GetCursorPosPx() (int, int, bool) {
 	return x, y, true
 }
 
-// IsEscapePressed reports whether Escape is held, polled by the scroll loop.
-//
-// On Linux this is implemented by a long-lived `xdotool key` listener goroutine
-// that never terminates on its own (the process stays alive until the app
-// exits, so the goroutine is deliberately not recovered — see
-// capture_linux_test.go for the rationale and the Wayland limitation).
-func IsEscapePressed() bool {
-	escOnce.Do(func() {
-		if !displayServer() || !hasTool("xdotool") {
-			return
-		}
-		go func() {
-			cmd := exec.Command("xdotool", "key")
-			stdout, err := cmd.StdoutPipe()
-			if err != nil {
-				return
-			}
-			if err := cmd.Start(); err != nil {
-				return
-			}
-			defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
-			scanner := bufio.NewScanner(stdout)
-			for scanner.Scan() {
-				line := scanner.Text()
-				if strings.Contains(line, "ESC") {
-					escMu.Lock()
-					escPressed = strings.Contains(line, "keydown")
-					escMu.Unlock()
-				}
-			}
-		}()
-	})
-	escMu.RLock()
-	defer escMu.RUnlock()
-	return escPressed
-}
-
+// IsEscapePressed is always false on Linux: the CLI toolset cannot observe key
+// state without taking the keyboard over, so the scroll loop relies on its
+// pointer and timeout cancellation instead.
+func IsEscapePressed() bool { return false }

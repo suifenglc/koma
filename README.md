@@ -66,9 +66,11 @@
 | 会话类型 | 需要的工具 | Fedora 补装命令 |
 | :--- | :--- | :--- |
 | X11 | `scrot`、`xdotool`、`xrandr` | `sudo dnf install scrot xdotool xorg-x11-utils` |
-| Wayland | `grim` | `sudo dnf install grim` |
+| Wayland | `grim`；多显示器再加 `wlr-randr` | `sudo dnf install grim wlr-randr` |
 
-Wayland 受协议限制无法枚举任意窗口矩形，因此窗口级吸附（`ListVisibleWindows`）与元素级吸附不可用，Koma 会自动降级为整屏框选。
+- Wayland 下 Koma 只依赖 `grim`：显示器尺寸由合成器自己的查询工具给出（`wlr-randr` / `swaymsg` / `hyprctl` / `weston-info`），四者都缺席时 Koma 会截一张图自己量出尺寸，所以 GNOME 单屏会话装好 `grim` 就能用。
+- 窗口级吸附（`ListVisibleWindows`）在 X11 下用 `xdotool` 枚举；Wayland 受协议限制无法枚举任意窗口矩形，Koma 会自动降级为整屏框选。
+- 滚动长截图需要向合成器发送滚轮事件，仅 X11 会话可用。
 
 ## 快捷键
 

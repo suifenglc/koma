@@ -26,14 +26,23 @@ go tool mygo build
 ```
 
 - `internal/winapi/capture_linux.go` (`//go:build linux`) is the Linux desktop
-  bridge: X11 via `scrot` + `xdotool` + `xrandr`, Wayland via `grim`. HDR capture
-  and UIA-style element probing are Windows-only, so `ElementProber` returns nil
-  there and `ScreenGrabber` reuses `CaptureRect`.
+  bridge: X11 via `scrot` + `xdotool` + `xrandr`, Wayland via `grim`. Both
+  screenshot tools address a rect natively (`scrot -a X,Y,W,H`, `grim -g
+  "x,y WxH"`), and every capture round-trips through a temp PNG that Koma
+  decodes, so the returned image is already sized to the requested rect and the
+  PNG's own dimensions are the source of truth. HDR capture and UIA-style
+  element probing are Windows-only, so `ElementProber` returns nil there and
+  `ScreenGrabber` reuses `CaptureRect`.
+- Wayland geometry comes from the compositor's own query tool (`wlr-randr`,
+  `swaymsg`, `hyprctl`, `weston-info`), cached briefly. None of those existing
+  (GNOME's Mutter answers none), `probeBounds` captures once and reads the
+  screen size from the PNG, so a single-monitor session works with only
+  `grim`. Multi-output GNOME Wayland is limited to the probed monitor.
 - Keep Linux free of cgo: no X11/GBM/Vulkan client libraries. Capture must go
   through the compositor's CLI tools so `CGO_ENABLED=0` holds.
 - `mygo.json` `linux.depends.rpm` lists the runtime RPM requirements
-  (`xdotool`, `scrot`, `grim`, `libnotify`); `webview: false`
-  because Koma never shows a web page.
+  (`xdotool`, `scrot`, `xorg-x11-utils`, `grim`, `wlr-randr`, `libnotify`);
+  `webview: false` because Koma never shows a web page.
 
 When changing UI, shaders, icons, or layout, inspect `KOMA_PREVIEW_DIR` PNGs (`Home`, `QQ overlay`, `100% fullscreen overlay`, `Studio`, `Scroll overlay`).
 

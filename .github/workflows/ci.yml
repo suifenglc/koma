@@ -70,5 +70,11 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go tool mygo build -platform linux/amd64
+      - name: Run Linux unit tests
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: go test -count=1 -timeout 5m ./internal/winapi/
       - name: List Linux artifacts
         run: ls -lh build/linux-amd64
