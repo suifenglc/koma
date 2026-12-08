@@ -31,6 +31,10 @@ import (
 // those answers, Koma captures the screen once and reads its own extent, so a
 // single-monitor session still works with only grim installed.
 //
+// Screenshots and geometry alike report physical pixels, while the overlay
+// window is sized in the session's logical units, so a scaled desktop also
+// needs its scale factor: Koma reads it from GNOME's ~/.config/monitors.xml.
+//
 // Every entry point reports errLinuxCapture when the session lacks a usable
 // tool, and the app then disables the affected feature instead of failing the
 // whole capture.
@@ -253,7 +257,7 @@ func ListMonitors() []Monitor {
 			mons = []Monitor{oneMonitor(1, "wayland", b)}
 		}
 	}
-	return mons
+	return sessionScaled(mons)
 }
 
 func oneMonitor(handle uintptr, name string, bounds image.Rectangle) Monitor {
@@ -262,6 +266,63 @@ func oneMonitor(handle uintptr, name string, bounds image.Rectangle) Monitor {
 		Bounds: bounds, Work: bounds,
 		DPI: 96, Scale: 1, Primary: true, SDRWhiteNits: sdrWhiteNits,
 	}
+}
+
+var (
+	sessionScaleOnce sync.Once
+	sessionScaleVal  float64
+)
+
+// sessionScale reports the desktop's display scale, or 1 when nothing says
+// otherwise. Geometry tools and screenshots alike answer in physical pixels,
+// while the overlay window is sized in the session's logical units, so a scaled
+// desktop needs the factor to land the overlay on screen. GNOME persists the
+// scale it applied to each monitor in ~/.config/monitors.xml, the one source a
+// capture tool never reports.
+func sessionScale() float64 {
+	sessionScaleOnce.Do(func() {
+		if home := os.Getenv("HOME"); home != "" {
+			if data, err := os.ReadFile(filepath.Join(home, ".config", "monitors.xml")); err == nil {
+				sessionScaleVal = parseMonitorsScale(data)
+			}
+		}
+	})
+	if sessionScaleVal < 1 {
+		return 1
+	}
+	return sessionScaleVal
+}
+
+// parseMonitorsScale reads the first "<scale>" entry of a monitors.xml dump.
+// Fractional scaling reports a value such as 1.5, so the answer stays a float.
+func parseMonitorsScale(data []byte) float64 {
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "<scale>") {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "<scale>"), "</scale>"))
+		v, err := strconv.ParseFloat(rest, 64)
+		if err != nil || v < 1 {
+			continue
+		}
+		return v
+	}
+	return 1
+}
+
+// sessionScaled stamps the desktop scale onto every reported monitor, leaving
+// geometry in physical pixels so cursor math keeps working unchanged.
+func sessionScaled(mons []Monitor) []Monitor {
+	s := sessionScale()
+	if s <= 1 || len(mons) == 0 {
+		return mons
+	}
+	for i := range mons {
+		mons[i].Scale = s
+		mons[i].DPI = int(96*s + 0.5)
+	}
+	return mons
 }
 
 func unionMonitorBounds(mons []Monitor) image.Rectangle {

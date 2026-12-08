@@ -223,6 +223,38 @@ func TestListMonitorsNeverNegative(t *testing.T) {
 	}
 }
 
+// TestParseMonitorsScale reads the scale GNOME persisted for its monitors, so a
+// scaled Wayland session places the overlay in the session's logical units.
+func TestParseMonitorsScale(t *testing.T) {
+	dump := `<?xml version="1.0" encoding="UTF-8"?>
+<monitors version="2">
+  <monitor>
+    <vendor>DEL</vendor>
+    <product>0x1234</product>
+    <width>1920</width>
+    <height>1080</height>
+    <rate>59.81</rate>
+    <scale>2</scale>
+    <transform>1</transform>
+    <primary>1</primary>
+    <monitorspec>1920x1080@59.81</monitorspec>
+  </monitor>
+</monitors>
+`
+	if got := parseMonitorsScale([]byte(dump)); got != 2 {
+		t.Errorf("int scale = %v, want 2", got)
+	}
+	if got := parseMonitorsScale([]byte("<scale>1.5</scale>")); got != 1.5 {
+		t.Errorf("fractional scale = %v, want 1.5", got)
+	}
+	if got := parseMonitorsScale([]byte("<monitors/></monitors>")); got != 1 {
+		t.Errorf("absent scale = %v, want 1", got)
+	}
+	if got := parseMonitorsScale(nil); got != 1 {
+		t.Errorf("empty dump = %v, want 1", got)
+	}
+}
+
 // TestCaptureRectRejectsEmptyRect ensures the capture path validates its
 // geometry before spawning a screenshot tool.
 func TestCaptureRectRejectsEmptyRect(t *testing.T) {

@@ -61,6 +61,8 @@
 - `koma-<version>-1.x86_64.rpm`：`sudo dnf install ./koma-<version>-1.x86_64.rpm`
 - `koma-<version>-linux-<arch>.tar.gz`：解压后运行 `./install.sh`，安装到 `~/.local`
 
+运行 Koma 需要桌面 GTK3 库（`gtk3`、`glib2`、`cairo`、`gdk-pixbuf2`），RPM 安装包已一并声明；用免安装压缩包则需 `sudo dnf install gtk3 glib2 cairo gdk-pixbuf2`。
+
 截图能力依赖的运行时工具（RPM 包已声明，首次运行若缺失请补装）：
 
 | 会话类型 | 需要的工具 | Fedora 补装命令 |
@@ -68,7 +70,7 @@
 | X11 | `scrot`、`xdotool`、`xrandr` | `sudo dnf install scrot xdotool xorg-x11-utils` |
 | Wayland | `grim`；多显示器再加 `wlr-randr` | `sudo dnf install grim wlr-randr` |
 
-- Wayland 下 Koma 只依赖 `grim`：显示器尺寸由合成器自己的查询工具给出（`wlr-randr` / `swaymsg` / `hyprctl` / `weston-info`），四者都缺席时 Koma 会截一张图自己量出尺寸，所以 GNOME 单屏会话装好 `grim` 就能用。
+- Wayland 下 Koma 只依赖 `grim`：显示器尺寸由合成器自己的查询工具给出（`wlr-randr` / `swaymsg` / `hyprctl` / `weston-info`），四者都缺席时 Koma 会截一张图自己量出尺寸，所以 GNOME 单屏会话装好 `grim` 就能用。显示缩放不是 100% 时，Koma 从 GNOME 的 `~/.config/monitors.xml` 读缩放系数，让覆盖层窗口落在正确的逻辑尺寸上。
 - 窗口级吸附（`ListVisibleWindows`）在 X11 下用 `xdotool` 枚举；Wayland 受协议限制无法枚举任意窗口矩形，Koma 会自动降级为整屏框选。
 - 滚动长截图需要向合成器发送滚轮事件，仅 X11 会话可用。
 

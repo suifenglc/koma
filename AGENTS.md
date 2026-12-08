@@ -41,8 +41,11 @@ go tool mygo build
 - Keep Linux free of cgo: no X11/GBM/Vulkan client libraries. Capture must go
   through the compositor's CLI tools so `CGO_ENABLED=0` holds.
 - `mygo.json` `linux.depends.rpm` lists the runtime RPM requirements
-  (`xdotool`, `scrot`, `xorg-x11-utils`, `grim`, `wlr-randr`, `libnotify`);
-  `webview: false` because Koma never shows a web page.
+  (`gtk3`, `glib2`, `cairo`, `gdk-pixbuf2`, `libnotify`, `xdotool`, `scrot`,
+  `xorg-x11-utils`, `grim`, `wlr-randr`); `webview: false` because Koma never
+  shows a web page. MyGo's Linux backend dlopens `libgdk-3.so.0`,
+  `libgtk-3.so.0`, `libglib-2.0.so.0` and friends, so a missing GTK3 stack is
+  the first thing to check when Koma cannot start on Fedora.
 
 When changing UI, shaders, icons, or layout, inspect `KOMA_PREVIEW_DIR` PNGs (`Home`, `QQ overlay`, `100% fullscreen overlay`, `Studio`, `Scroll overlay`).
 
